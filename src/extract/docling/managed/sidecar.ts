@@ -174,6 +174,14 @@ export class DoclingSidecar {
 		this.stop();
 	}
 
+	/** Stops the sidecar and waits until the process is gone, so its files can be moved or replaced. */
+	async shutdown(): Promise<void> {
+		await this.starting?.catch(() => undefined);
+		const child = this.child;
+		this.dispose();
+		if (child) await new Promise((resolve) => child.once('close', resolve));
+	}
+
 	private spawn(): Promise<void> {
 		this.stdout.reset();
 		this.stderrBuffer = '';

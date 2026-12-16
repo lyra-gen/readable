@@ -7,13 +7,17 @@ stdin closes, so it never outlives Obsidian, even after a crash.
 
 Requests (plugin -> sidecar):
   convert(path, output_path?,
-          options: {kind, ocr, table_mode, chunk_pages, images_dir,
+          options: {kind, ocr, table_mode, equations, chunk_pages, images_dir,
                     checkpoint_dir, language, timestamps, vision,
                     describe_pictures, describe_image})
       ocr: {mode, languages, engine}. mode is "auto" (pages without a text
       layer), "all" (every page) or "off". languages are BCP-47 tags in
-      order of preference. engine is "auto", "ocrmac" or "rapidocr"; the
-      engine's Python package must be installed (the plugin's add-ons).
+      order of preference. engine is "auto", "ocrmac", "rapidocr" or
+      "granite"; the engine's Python package must be installed (the plugin's
+      add-ons). With "granite", the Granite Docling model reads each page that
+      mode picks whole, instead of the layout, table and OCR models; the
+      other pages of the same PDF take the usual route. equations: write
+      them as LaTeX, read by the older Granite Docling model.
       vision: {url, api_key, model, prompt} of an OpenAI-compatible server. With
       describe_pictures, pictures inside documents get a description from
       it (Docling's picture-description stage). With describe_image, a
@@ -43,7 +47,8 @@ Requests (plugin -> sidecar):
       models folder; converts read them from there, and the plugin runs this
       process with HF_HUB_OFFLINE=1 except while installing). With addon "speech", load the
       Whisper model instead; with addon "rapidocr" (or at base install, with
-      ocr), run the OCR engine once so its language models are fetched. Fails
+      ocr), run the OCR engine once so its language models are fetched; with
+      addon "granite" or "equations", fetch that model and load it. Fails
       when no installed engine reads the languages, so the plugin can say so.
   warmup(options) -> null  load the models for these options now (Whisper
       for kind "audio" or "video", else the PDF models)
@@ -52,7 +57,9 @@ Requests run on two lanes, each one at a time in arrival order: audio and
 video converts, their warmup and the speech add-on's download on the media
 lane; everything else on the document lane. Whisper (MLX on Apple Silicon) and
 the document models (PyTorch) share nothing, so a recording is transcribed
-while a document is read. Only the document lane touches _converters, only the
+while a document is read. The Granite Docling models also run on MLX, which
+allows one user at a time: Docling locks it, and a document that waits for a
+recording reports progress meanwhile (waiting_for_mlx). Only the document lane touches _converters, only the
 media lane _asr_converters. Two documents never convert at once: Docling's PDF
 backend (pdfium) is not thread-safe, see docling-project/docling#1191.
 
@@ -72,6 +79,7 @@ stream. Docling's logging also goes to stderr; the plugin keeps it for the dev
 log.
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -215,26 +223,11 @@ def models_dir():
     return folder if folder and os.path.isdir(folder) else None
 
 
-def converter_for(ocr, table_mode, pictures=False, vision=None):
-    """One converter per option set; Docling caches its loaded models on it. `vision` adds picture descriptions."""
-    vision_key = (vision or {}).get("url"), (vision or {}).get("model"), (vision or {}).get("prompt")
-    key = (ocr_key(ocr), table_mode, pictures, vision_key)
-    if key in _converters:
-        return _converters[key]
-    from docling.datamodel.base_models import InputFormat
-    from docling.datamodel.pipeline_options import PdfPipelineOptions, PictureDescriptionApiOptions, TableFormerMode
-    from docling.document_converter import DocumentConverter, ImageFormatOption, PdfFormatOption
+def picture_options(options, pictures, vision):
+    """Sets what becomes of pictures, the same for both pipelines."""
+    from docling.datamodel.pipeline_options import PictureDescriptionApiOptions
 
-    options = PdfPipelineOptions()
-    if models_dir():
-        # Read the models downloaded at install; never resolve them over the network
-        options.artifacts_path = models_dir()
-    ocr_options = ocr_options_for(*ocr_key(ocr))
-    options.do_ocr = ocr_options is not None
-    if ocr_options is not None:
-        options.ocr_options = ocr_options
-    options.do_table_structure = True
-    # Keep the pictures the layout model finds, at 2x for legible figures
+    # Keep the pictures the model finds, at 2x for legible figures
     options.generate_picture_images = pictures or bool(vision)
     options.images_scale = 2.0
     if vision:
@@ -249,6 +242,100 @@ def converter_for(ocr, table_mode, pictures=False, vision=None):
             timeout=PICTURE_DESCRIBE_TIMEOUT,
             concurrency=1,
         )
+
+
+# Granite Docling V2 500M reads scanned pages; the 258M model reads equations.
+# V2 2B was no better on our pages and took 5 to 45 times as long.
+GRANITE_PRESET = "granite_docling_v2_500m"
+GRANITE_REPO = "ibm-granite/granite-docling-v2-500m"
+EQUATIONS_PRESET = "granite_docling"
+EQUATIONS_REPO = "ibm-granite/granite-docling-258M-mlx"
+# Plenty for one equation; a model caught in a loop stops here
+EQUATION_MAX_TOKENS = 1024
+
+
+def granite_converter(pictures=False, vision=None):
+    """The converter in which Granite Docling reads whole pages."""
+    key = ("granite", pictures, vision_key(vision))
+    if key in _converters:
+        return _converters[key]
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import VlmConvertOptions, VlmPipelineOptions
+    from docling.datamodel.vlm_engine_options import MlxVlmEngineOptions
+    from docling.document_converter import DocumentConverter, ImageFormatOption, PdfFormatOption
+    from docling.pipeline.vlm_pipeline import VlmPipeline
+
+    options = VlmPipelineOptions(vlm_options=VlmConvertOptions.from_preset(GRANITE_PRESET, engine_options=MlxVlmEngineOptions()))
+    if models_dir():
+        options.artifacts_path = models_dir()
+    picture_options(options, pictures, vision)
+    converter = DocumentConverter(
+        format_options={
+            InputFormat.PDF: PdfFormatOption(pipeline_cls=VlmPipeline, pipeline_options=options),
+            InputFormat.IMAGE: ImageFormatOption(pipeline_cls=VlmPipeline, pipeline_options=options),
+        }
+    )
+    _converters[key] = converter
+    return converter
+
+
+def keep_equation_boxes():
+    """Makes Docling crop equations to the box its layout model drew, joined with the text found in it.
+
+    Docling shrinks the box to that text. OCR does not read an integral or a root as text, so a scanned
+    equation lost its left half and came out as different, believable mathematics. Docling joins the two
+    for tables already; this does it for equations.
+    """
+    from docling.utils.layout_postprocessor import LayoutPostprocessor
+    from docling_core.types.doc import BoundingBox, DocItemLabel
+
+    shrink = LayoutPostprocessor._adjust_cluster_bboxes
+    if getattr(shrink, "keeps_equations", False):
+        return
+
+    def adjust(self, clusters):
+        drawn = {id(c): c.bbox for c in clusters if c.label == DocItemLabel.FORMULA}
+        clusters = shrink(self, clusters)
+        for c in clusters:
+            if id(c) in drawn:
+                box = drawn[id(c)]
+                c.bbox = BoundingBox(l=min(box.l, c.bbox.l), t=min(box.t, c.bbox.t), r=max(box.r, c.bbox.r), b=max(box.b, c.bbox.b))
+        return clusters
+
+    adjust.keeps_equations = True
+    LayoutPostprocessor._adjust_cluster_bboxes = adjust
+
+
+def vision_key(vision):
+    return tuple((vision or {}).get(name) for name in ("url", "model", "prompt"))
+
+
+def converter_for(ocr, table_mode, pictures=False, vision=None, equations=False):
+    """One converter per option set; Docling caches its loaded models on it. `vision` adds picture descriptions."""
+    key = (ocr_key(ocr), table_mode, pictures, vision_key(vision), equations)
+    if key in _converters:
+        return _converters[key]
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import CodeFormulaVlmOptions, PdfPipelineOptions, TableFormerMode
+    from docling.document_converter import DocumentConverter, ImageFormatOption, PdfFormatOption
+
+    options = PdfPipelineOptions()
+    if models_dir():
+        # Read the models downloaded at install; never resolve them over the network
+        options.artifacts_path = models_dir()
+    ocr_options = ocr_options_for(*ocr_key(ocr))
+    options.do_ocr = ocr_options is not None
+    if ocr_options is not None:
+        options.ocr_options = ocr_options
+    options.do_table_structure = True
+    picture_options(options, pictures, vision)
+    if equations:
+        from docling.datamodel.vlm_engine_options import MlxVlmEngineOptions
+
+        keep_equation_boxes()
+        options.do_formula_enrichment = True
+        options.code_formula_options = CodeFormulaVlmOptions.from_preset(EQUATIONS_PRESET, engine_options=MlxVlmEngineOptions())
+        options.code_formula_options.model_spec.max_new_tokens = EQUATION_MAX_TOKENS
     options.table_structure_options.mode = (
         TableFormerMode.FAST if table_mode == "fast" else TableFormerMode.ACCURATE
     )
@@ -265,23 +352,34 @@ def converter_for(ocr, table_mode, pictures=False, vision=None):
 _asr_converters = {}
 
 
+def picture_choices(options):
+    """(keep pictures, the vision server that describes them or None) for a convert's options."""
+    describe = (options.get("kind") or "document") == "document" and options.get("describe_pictures")
+    return bool(options.get("images_dir")), (options.get("vision") or None) if describe else None
+
+
 def document_converter(options):
-    """The converter `convert` uses for these options, so `warmup` loads the same one."""
-    images_dir = options.get("images_dir") or None
-    vision = options.get("vision") or None
-    kind = options.get("kind") or "document"
-    describe_pictures = bool(vision) and bool(options.get("describe_pictures")) and kind == "document"
+    """The usual converter for these options, so `warmup` loads the one `convert` uses."""
     return converter_for(
-        options.get("ocr", True), options.get("table_mode", "accurate"), bool(images_dir), vision if describe_pictures else None
+        options.get("ocr", True),
+        options.get("table_mode", "accurate"),
+        *picture_choices(options),
+        equations=bool(options.get("equations")),
     )
 
 
-def initialize(converter, input_format):
+def initialize(converter, input_format, mlx=False):
     """Loads the pipeline's models now; an OCR language no engine serves becomes a plain message for the user."""
     from docling.exceptions import OcrLanguageNotSupportedError
 
+    lock = contextlib.nullcontext()
+    if mlx:
+        # Docling locks MLX only while a model runs; loading one beside Whisper needs the lock too.
+        # Imported only here: an install not yet updated has no such module, and no add-on that needs it
+        from docling.models.utils.mlx_lock import MLX_GLOBAL_LOCK as lock
     try:
-        converter.initialize_pipeline(input_format)
+        with lock:
+            converter.initialize_pipeline(input_format)
     except OcrLanguageNotSupportedError as error:
         logging.warning("OCR language not supported:\n%s", error)
         raise RuntimeError(
@@ -460,8 +558,10 @@ def transcribe(request_id, path, options, started):
     try:
         if is_cancelled(request_id):
             return result("cancelled", "", [], None, started, ocr=False)
+        _transcribing.set()
         converted = converter.convert(audio_path, raises_on_error=False)
     finally:
+        _transcribing.clear()
         if temp:
             remove_quietly(temp)
     markdown = transcript_markdown(converted.document, bool(options.get("timestamps", True))) if converted.document else ""
@@ -618,18 +718,160 @@ def status_of(result):
     return status.value if hasattr(status, "value") else str(status)
 
 
+# A page with less text than this under a page-sized picture is a scan: a stamp or page number is not a text layer.
+SCAN_MAX_CHARS = 50
+SCAN_MIN_COVER = 0.5
+
+
+def is_scan(page):
+    """Whether a pypdfium2 page has no text layer worth the name: nothing but drawings, or a page-sized picture."""
+    import pypdfium2.raw as pdfium
+
+    textpage = page.get_textpage()
+    try:
+        chars = len("".join(textpage.get_text_bounded().split()))
+    finally:
+        textpage.close()
+    if chars >= SCAN_MAX_CHARS:
+        return False
+    width, height = page.get_size()
+    covered, drawn = 0.0, False
+    for item in page.get_objects(max_depth=3):
+        drawn = True
+        if item.type == pdfium.FPDF_PAGEOBJ_IMAGE:
+            left, bottom, right, top = item.get_bounds()
+            covered += max(0, right - left) * max(0, top - bottom)
+    return (drawn and chars == 0) or covered >= SCAN_MIN_COVER * width * height
+
+
+# How far, of 255, a mark must stand out from the paper. Scaled down, scanner noise averages out; a line of text does not.
+INK_MIN_CONTRAST = 24
+
+
+def is_blank(image):
+    """Whether a page picture is empty paper. Granite Docling invents text for one; the usual OCR finds none."""
+    gray = image.convert("L")
+    gray.thumbnail((600, 600))
+    # Scanners leave shadows along the edges
+    width, height = gray.size
+    levels = gray.crop((width // 25, height // 25, width - width // 25, height - height // 25)).histogram()
+    total, seen, paper = sum(levels), 0, 0
+    for level, count in enumerate(levels):
+        seen += count
+        if seen * 2 >= total:
+            paper = level
+            break
+    low = next(level for level, count in enumerate(levels) if count)
+    high = next(level for level in range(255, -1, -1) if levels[level])
+    return max(paper - low, high - paper) < INK_MIN_CONTRAST
+
+
+def granite_pages(path, ocr, first, last):
+    """The pages of first..last that Granite Docling reads, as a set; empty unless it is the OCR engine."""
+    mode, _languages, engine = ocr_key(ocr)
+    if engine != "granite" or mode == "off":
+        return set()
+    import pypdfium2
+
+    pdf = pypdfium2.PdfDocument(path)
+    try:
+        pages = ((number, pdf[number - 1]) for number in range(first, last + 1))
+        return {number for number, page in pages if (mode == "all" or is_scan(page)) and not is_blank(page.render(scale=1).to_pil())}
+    finally:
+        pdf.close()
+
+
+def page_runs(first, last, granite):
+    """first..last as (first, last, by granite) runs of neighbours read the same way, in order."""
+    runs = []
+    for number in range(first, last + 1):
+        by_granite = number in granite
+        if runs and runs[-1][2] == by_granite:
+            runs[-1] = (runs[-1][0], number, by_granite)
+        else:
+            runs.append((number, number, by_granite))
+    return runs
+
+
+def has_text(converted):
+    return bool(converted.document and converted.document.export_to_markdown(image_placeholder="").strip())
+
+
+def read_with_granite(path, options, page_range=None):
+    """Docling's result with Granite Docling reading the pages, or None when it failed or found no text."""
+    from docling.datamodel.base_models import InputFormat
+
+    converter = granite_converter(*picture_choices(options))
+    initialize(converter, InputFormat.PDF if page_range else InputFormat.IMAGE, mlx=True)
+    converted = converter.convert(path, raises_on_error=False, **({"page_range": page_range} if page_range else {}))
+    if status_of(converted) == "success" and has_text(converted):
+        return converted
+    logging.warning("Granite Docling read nothing in %s %s (%s); using the usual OCR", path, page_range or "", status_of(converted))
+    return None
+
+
+def read_image(path, options):
+    """Docling's result for an image, by Granite Docling when it is the OCR engine."""
+    from PIL import Image
+
+    mode, _languages, engine = ocr_key(options.get("ocr", True))
+    converted = None
+    if engine == "granite" and mode != "off":
+        with Image.open(path) as image:
+            blank = is_blank(image)
+        converted = None if blank else read_with_granite(path, options)
+    return converted or document_converter(options).convert(path, raises_on_error=False)
+
+
+# Set while Whisper transcribes
+_transcribing = threading.Event()
+MLX_WAIT_NOTICE = 20
+
+
+@contextlib.contextmanager
+def waiting_for_mlx(request_id, options, state):
+    """While a recording holds MLX, a document that needs it stands still for minutes. Repeats the
+    progress in `state` meanwhile, so the plugin does not take the wait for a stall; a recording that
+    hangs has its own timeout."""
+    if not options.get("equations") and ocr_key(options.get("ocr", True))[2] != "granite":
+        yield
+        return
+    done = threading.Event()
+
+    def repeat():
+        while not done.wait(MLX_WAIT_NOTICE):
+            if _transcribing.is_set():
+                notify("progress", {"id": request_id, **state})
+
+    thread = threading.Thread(target=repeat, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()
+
+
 # A document is as good as its worst chunk.
 _RANK = {"failure": 3, "partial_success": 2, "skipped": 1, "success": 0}
 
 
 def convert(request_id, params):
+    options = params.get("options") or {}
+    if options.get("kind") in MEDIA_KINDS:
+        return transcribe(request_id, params["path"], options, time.monotonic())
+    state = {"done": 0, "total": 0}
+    with waiting_for_mlx(request_id, options, state):
+        return convert_document(request_id, params, state)
+
+
+def convert_document(request_id, params, state):
+    """Documents and images. `state`: the progress last reported, kept current for waiting_for_mlx."""
     from docling.datamodel.base_models import InputFormat
 
     path = params["path"]
     options = params.get("options") or {}
     started = time.monotonic()
-    if options.get("kind") in ("audio", "video"):
-        return transcribe(request_id, path, options, started)
     # Old .doc/.xls/.ppt: Docling has LibreOffice convert them, and reads the command from here on each file.
     # The plugin finds it (Obsidian's PATH is too bare for Docling's own lookup); every document request sets it.
     libreoffice = options.get("libreoffice")
@@ -641,7 +883,7 @@ def convert(request_id, params):
         prepared = prepared_image(path)
         if prepared:
             try:
-                return convert(request_id, {**params, "path": prepared})
+                return convert_document(request_id, {**params, "path": prepared}, state)
             finally:
                 remove_quietly(prepared)
     chunk = max(1, int(options.get("chunk_pages") or 5))
@@ -649,7 +891,7 @@ def convert(request_id, params):
     vision = options.get("vision") or None
     kind = options.get("kind") or "document"
     converter = document_converter(options)
-    initialize(converter, InputFormat.PDF)
+    initialize(converter, InputFormat.PDF, mlx=bool(options.get("equations")))
     if kind == "image" and vision and options.get("describe_image"):
         # The whole picture, described directly; OCR text (if any) follows below.
         # A failed description leaves the text: the file fails only when there is nothing at all.
@@ -659,7 +901,7 @@ def convert(request_id, params):
         except Exception as error:
             logging.warning("Describing %s failed: %s", path, error)
             problems.append({"component_type": "vision", "module_name": "", "error_message": f"No picture description: {error}"})
-        converted = converter.convert(path, raises_on_error=False)
+        converted = read_image(path, options)
         text = export_markdown(converted.document, images_dir, 0).strip() if converted.document else ""
         text = "" if text == "<!-- image -->" else text
         status = "success" if description or text else status_of(converted)
@@ -679,7 +921,7 @@ def convert(request_id, params):
     total = pdf_page_count(path) if path.lower().endswith(".pdf") else None
     if not total:
         # Not a PDF, or unreadable as one: a single pass, no page progress
-        converted = converter.convert(path, raises_on_error=False)
+        converted = read_image(path, options) if kind == "image" else converter.convert(path, raises_on_error=False)
         return result(
             status_of(converted),
             export_markdown(converted.document, images_dir, 0) if converted.document else "",
@@ -692,27 +934,42 @@ def convert(request_id, params):
     ranges = [(first, min(total, first + chunk - 1)) for first in range(1, total + 1, chunk)]
     saved = checkpoint.saved(len(ranges))
     parts, errors, worst = [], [], "success"
-    notify("progress", {"id": request_id, "done": ranges[saved - 1][1] if saved else 0, "total": total})
+    state.update(done=ranges[saved - 1][1] if saved else 0, total=total)
+    notify("progress", {"id": request_id, **state})
     for index, (first, last) in enumerate(ranges):
         if is_cancelled(request_id):
             return result("cancelled", "", [], total, started)
         part = checkpoint.load(index) if index < saved else None
         if part is None:
-            converted = converter.convert(path, raises_on_error=False, page_range=(first, last))
-            text = export_markdown(converted.document, images_dir, index).strip() if converted.document else ""
-            part = {"status": status_of(converted), "errors": errors_of(converted), "text": text}
+            part = read_chunk(path, options, converter, index, first, last)
             checkpoint.save(index, part)
         if _RANK.get(part["status"], 3) > _RANK[worst]:
             worst = part["status"]
         errors.extend(part["errors"])
         if part["text"]:
             parts.append(part["text"])
-        notify("progress", {"id": request_id, "done": last, "total": total})
+        state["done"] = last
+        notify("progress", {"id": request_id, **state})
 
     # Some chunks failed but others produced text: partial, not a failure
     if worst == "failure" and parts:
         worst = "partial_success"
     return result(worst, "\n\n".join(parts), errors, total, started)
+
+
+def read_chunk(path, options, converter, index, first, last):
+    """One chunk of a PDF: {status, errors, text}. Scanned pages go to Granite Docling when it is the OCR engine."""
+    texts, errors, worst = [], [], "success"
+    for number, (start, end, by_granite) in enumerate(page_runs(first, last, granite_pages(path, options.get("ocr", True), first, last))):
+        converted = read_with_granite(path, options, (start, end)) if by_granite else None
+        converted = converted or converter.convert(path, raises_on_error=False, page_range=(start, end))
+        if converted.document:
+            texts.append(export_markdown(converted.document, options.get("images_dir") or None, f"{index}-{number}" if number else index).strip())
+        errors.extend(errors_of(converted))
+        if _RANK.get(status_of(converted), 3) > _RANK[worst]:
+            worst = status_of(converted) if status_of(converted) in _RANK else "failure"
+    text = "\n\n".join(text for text in texts if text)
+    return {"status": "partial_success" if worst == "failure" and text else worst, "errors": errors, "text": text}
 
 
 class Checkpoint:
@@ -768,6 +1025,14 @@ def download(_request_id, params):
     if addon == "rapidocr":
         prefetch_ocr({**(params.get("ocr") or {}), "engine": "rapidocr"})
         return None
+    if addon in ADDON_MODELS:
+        from docling.datamodel.base_models import InputFormat
+
+        download_pinned_model(*ADDON_MODELS[addon])
+        # Loaded once now, so a machine that cannot run it says so here and not on a file
+        converter = granite_converter() if addon == "granite" else converter_for(False, "fast", equations=True)
+        initialize(converter, InputFormat.PDF, mlx=True)
+        return None
     if addon:
         return None
     download_pinned_models()
@@ -790,6 +1055,12 @@ MODEL_REVISIONS = {
     "docling-project/CodeFormulaV2": "ecedbe111d15c2dc60bfd4a823cbe80127b58af4",
 }
 
+# The models of the granite and equations add-ons, pinned the same way.
+ADDON_MODELS = {
+    "granite": (GRANITE_REPO, "5c755096c2bda47ca448794fb842f758dd959a58"),
+    "equations": (EQUATIONS_REPO, "e9939db25d2f296c8678d0491c4609a8c596c50a"),
+}
+
 # Whisper for Apple Silicon (mlx-whisper), pinned the same way; loaded from
 # the folder when it is there, else mlx-whisper fetches `main` itself.
 WHISPER_MLX_REPO = "mlx-community/whisper-turbo"
@@ -800,14 +1071,19 @@ def download_whisper_mlx():
     """The MLX Whisper model at its pinned commit, when this machine would use it (Apple Silicon with mlx-whisper)."""
     from docling.datamodel import asr_model_specs
 
-    folder = model_folder(WHISPER_MLX_REPO)
-    if not folder or asr_model_specs.WHISPER_TURBO.repo_id != WHISPER_MLX_REPO:
-        return
+    if asr_model_specs.WHISPER_TURBO.repo_id == WHISPER_MLX_REPO:
+        download_pinned_model(WHISPER_MLX_REPO, WHISPER_MLX_REVISION)
+
+
+def download_pinned_model(repo_id, revision):
+    """One model at its pinned commit, into the plugin's models folder when there is one."""
     from pathlib import Path
 
     from docling.models.utils.hf_model_download import download_hf_model
 
-    download_hf_model(repo_id=WHISPER_MLX_REPO, revision=WHISPER_MLX_REVISION, local_dir=Path(folder), progress=False)
+    folder = model_folder(repo_id)
+    if folder:
+        download_hf_model(repo_id=repo_id, revision=revision, local_dir=Path(folder), progress=False)
 
 
 def model_folder(repo_id):
@@ -820,7 +1096,6 @@ def download_pinned_models():
     """Docling's default models at their pinned commits, into the plugin's models folder; RapidOCR's through Docling."""
     from pathlib import Path
 
-    from docling.models.utils.hf_model_download import download_hf_model
     from docling.utils.model_downloader import download_models
 
     target = os.environ.get("READABLE_DOCLING_MODELS")
@@ -828,13 +1103,14 @@ def download_pinned_models():
         download_models(progress=False)
         return
     for repo_id, revision in MODEL_REVISIONS.items():
-        download_hf_model(repo_id=repo_id, revision=revision, local_dir=Path(model_folder(repo_id)), progress=False)
+        download_pinned_model(repo_id, revision)
     # RapidOCR's ONNX models (no Hugging Face repo to pin); everything else is above
     download_models(
         output_dir=Path(target),
         progress=False,
         with_layout=False,
         with_tableformer=False,
+        with_form_field_classifier=False,
         with_code_formula=False,
         with_picture_classifier=False,
     )
@@ -847,7 +1123,7 @@ def warmup(_request_id, params):
     if options.get("kind") in MEDIA_KINDS:
         asr_converter_for((options.get("language") or "").strip()).initialize_pipeline(InputFormat.AUDIO)
         return None
-    initialize(document_converter(options), InputFormat.PDF)
+    initialize(document_converter(options), InputFormat.PDF, mlx=bool(options.get("equations")))
     return None
 
 

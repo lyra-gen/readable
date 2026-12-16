@@ -13,7 +13,7 @@
   <a href="#install">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#your-files-stay-on-your-computer">Privacy</a> ·
-  <a href="https://github.com/lyra-gen/readable/releases">Changelog</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
   <a href="https://lyragen.co.uk/">LyraGen</a>
 </p>
 
@@ -101,7 +101,7 @@ Readable downloads its engines and models only when you press **Install** or **D
 |---|---|---|
 | `github.com` | uv, the Python it installs, and the llama.cpp model server | Installing Docling, or Readable's own AI |
 | `pypi.org`, `files.pythonhosted.org` | Docling and its Python packages; ffmpeg for the speech add-on | Installing Docling or an add-on |
-| `huggingface.co` | Docling's layout and table models, the Whisper speech model, and the chat models on the Models page | Installing Docling or the speech add-on, or downloading a model |
+| `huggingface.co` | Docling's layout and table models, the Whisper speech model, the Granite Docling models, and the chat models on the Models page | Installing Docling or an add-on, or downloading a model |
 | `www.modelscope.cn` | RapidOCR's text recognition models | Installing the RapidOCR add-on only |
 | The address under **LLM** | The text of each file, for its summary, title and tags | Each ingest, when AI features are on |
 
@@ -109,7 +109,7 @@ With **Readable's own** AI that last address is a server on this computer that o
 
 ### Files outside the vault
 
-Readable keeps its engines, models and each vault's queue in its own app-data folder, never in the vault: `~/Library/Application Support/Readable` on macOS, `%APPDATA%\Readable` on Windows, `~/.local/share/readable` on Linux. Docling with its models takes about 2 GB, the speech add-on about 2 GB more, and each chat model 2 to 6 GB. **Remove** and **Delete** in settings delete them. If you set an extra models folder, Readable reads `.gguf` files from it and never writes there.
+Readable keeps its engines, models and each vault's queue in its own app-data folder, never in the vault: `~/Library/Application Support/Readable` on macOS, `%APPDATA%\Readable` on Windows, `~/.local/share/readable` on Linux. Docling with its models takes about 2 GB, the speech add-on about 2 GB more, the Granite Docling and equations add-ons 1 to 1.5 GB each, and each chat model 2 to 6 GB. **Remove** and **Delete** in settings delete them. If you set an extra models folder, Readable reads `.gguf` files from it and never writes there.
 
 ### Programs it runs
 

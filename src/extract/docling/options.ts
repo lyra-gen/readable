@@ -8,8 +8,13 @@ export type TableMode = (typeof TABLE_MODES)[number];
 export const OCR_MODES = ['auto', 'all', 'off'] as const;
 export type OcrMode = (typeof OCR_MODES)[number];
 
-/** Which OCR engine reads the pages. `auto` is Docling's order: Apple Vision on a Mac, then RapidOCR. */
-export const OCR_ENGINES = ['auto', 'ocrmac', 'rapidocr'] as const;
+/**
+ * Which OCR engine reads the pages. `auto` is Docling's order: Apple Vision on
+ * a Mac, then RapidOCR. `granite` is no OCR engine to Docling: the Granite
+ * Docling model reads a scanned page whole, layout and tables included, in
+ * place of the usual pipeline; pages with a text layer still go through that.
+ */
+export const OCR_ENGINES = ['auto', 'ocrmac', 'rapidocr', 'granite'] as const;
 export type OcrEngine = (typeof OCR_ENGINES)[number];
 
 export interface OcrOptions {
@@ -25,6 +30,8 @@ export interface DoclingCommonOptions {
 	figures: boolean;
 	ocr: OcrOptions;
 	tableMode: TableMode;
+	/** Write equations as LaTeX; needs the equations add-on. */
+	equations: boolean;
 	/** Per-document limit, in seconds; past it the sidecar is killed. */
 	timeoutSec: number;
 }

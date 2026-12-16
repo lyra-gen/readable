@@ -34,6 +34,7 @@ export async function managedDocling(
 			figures: false,
 			ocr: { mode: 'auto', languages: ['en', 'ru'], engine: 'auto' },
 			tableMode: 'accurate',
+			equations: false,
 			timeoutSec: 600,
 			language: '',
 			timestamps: true,

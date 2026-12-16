@@ -4,11 +4,11 @@ import type ReadablePlugin from '../main';
 import type { AudioPolicy, DocumentPolicy, ImagePolicy, TextPolicy, VideoPolicy } from '../extract/kinds';
 import type { ExtractFormat } from '../notes/format';
 import type { SummaryLength } from '../llm/summarise';
-import { confirmAndInstall, confirmAndInstallAddon, confirmAndInstallSpeech, confirmAndRemove, describeAddon, describeInstall } from '../ui/docling-install';
+import { confirmAndInstall, confirmAndInstallAddon, confirmAndRemove, describeAddon, describeInstall } from '../ui/docling-install';
 import { addonAvailable } from '../extract/docling/managed/installer';
 import { describeLegacySupport, findLibreOffice, LIBREOFFICE_DOWNLOAD_URL } from '../extract/docling/managed/legacy-office';
 import type { AddonId } from '../extract/docling/managed/installer';
-import { resolveOcrLanguages, systemOcrLanguages } from '../extract/docling/ocr-languages';
+import { systemOcrLanguages } from '../extract/docling/ocr-languages';
 import type { OcrEngine } from '../extract/docling/options';
 import { tryModel } from './connection-tests';
 import { DEFAULT_PROMPTS } from '../llm/prompts';
@@ -79,6 +79,7 @@ const OCR_ENGINE_LABELS: Record<OcrEngine, string> = {
 	auto: 'Automatic',
 	ocrmac: 'Apple Vision (Mac)',
 	rapidocr: 'RapidOCR',
+	granite: 'Granite Docling (Apple Silicon)',
 };
 
 const AUDIO_LABELS: Record<AudioPolicy, string> = {
@@ -520,7 +521,7 @@ export class ReadableSettingTab extends PluginSettingTab {
 		return this.renderAddonStatus(setting, 'speech');
 	}
 
-	/** An add-on's state with Install; follows the install live. RapidOCR prefetches the OCR languages set now. */
+	/** An add-on's state with Install; follows the install live. While Docling itself needs an update, offers that instead. */
 	private renderAddonStatus(setting: Setting, addon: AddonId): () => void {
 		const docling = this.owner.managedDocling;
 		const draw = () => {
@@ -533,19 +534,13 @@ export class ReadableSettingTab extends PluginSettingTab {
 				return;
 			}
 			if (!docling.ready) return; // Docling itself first
-			if (!docling.addonInstalled(addon)) {
-				setting.addButton((b) =>
-					b
-						.setButtonText('Install')
-						.setCta()
-						.onClick(() => {
-							const onReady = () => this.owner.onDoclingReady();
-							if (addon === 'speech') return confirmAndInstallSpeech(this.app, docling, onReady);
-							const ocr = { mode: 'auto', languages: resolveOcrLanguages(this.owner.settings.ocrLanguages), engine: addon };
-							confirmAndInstallAddon(this.app, docling, addon, onReady, { ocr });
-						}),
-				);
-			}
+			if (docling.addonInstalled(addon)) return;
+			const onReady = () => this.owner.onDoclingReady();
+			setting.addButton((b) =>
+				docling.needsUpdate
+					? b.setButtonText('Update Docling').onClick(() => confirmAndInstall(this.app, docling, onReady))
+					: b.setButtonText('Install').setCta().onClick(() => confirmAndInstallAddon(this.app, docling, addon, onReady)),
+			);
 		};
 		draw();
 		return docling.onChange(draw);
@@ -753,7 +748,8 @@ export class ReadableSettingTab extends PluginSettingTab {
 									},
 									{
 										name: 'OCR engine',
-										desc: 'Automatic picks the best installed engine: Apple Vision on a Mac, then RapidOCR.',
+										aliases: ['granite', 'scan', 'handwriting'],
+										desc: 'Automatic picks Apple Vision on a Mac, then RapidOCR. Granite Docling is slower, but better with poor scans, their tables and equations.',
 										visible: usesOcr,
 										control: {
 											type: 'dropdown',
@@ -775,6 +771,12 @@ export class ReadableSettingTab extends PluginSettingTab {
 										render: (setting) => this.renderAddonStatus(setting, 'rapidocr'),
 									},
 									{
+										name: 'Granite Docling',
+										aliases: ['vlm', 'install'],
+										visible: () => usesOcr() && this.getControlValue('ocrEngine') === 'granite',
+										render: (setting) => this.renderAddonStatus(setting, 'granite'),
+									},
+									{
 										name: 'Table mode',
 										desc: 'Accurate recovers complex tables better; fast is quicker.',
 										visible: readsDocuments,
@@ -784,6 +786,23 @@ export class ReadableSettingTab extends PluginSettingTab {
 											defaultValue: DEFAULT_SETTINGS.doclingTableMode,
 											options: { accurate: 'Accurate', fast: 'Fast' },
 										},
+									},
+									{
+										name: 'Equations',
+										aliases: ['formula', 'latex', 'math'],
+										desc: 'Write equations as LaTeX, which Obsidian shows as math. Off leaves them out.',
+										visible: () => readsDocuments() && addonAvailable('equations'),
+										control: {
+											type: 'toggle',
+											key: 'equations',
+											defaultValue: DEFAULT_SETTINGS.equations,
+										},
+									},
+									{
+										name: 'Equations add-on',
+										aliases: ['formula', 'latex', 'install'],
+										visible: () => readsDocuments() && addonAvailable('equations') && this.getControlValue('equations') === true,
+										render: (setting) => this.renderAddonStatus(setting, 'equations'),
 									},
 									{
 										name: 'Pictures',

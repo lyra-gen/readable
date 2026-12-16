@@ -10,14 +10,14 @@
 /** uv, the installer: https://github.com/astral-sh/uv/releases */
 export const UV_VERSION = '0.12.24';
 
-export const DOCLING_VERSION = '2.138.0';
+export const DOCLING_VERSION = '2.158.0';
 
 /**
  * Passed to `uv pip install --exclude-newer`, so Docling's dependencies
  * resolve to what existed when we tested, not whatever was published since.
  * uv checks each file it downloads against the sha256 the index publishes.
  */
-export const RESOLVE_CUTOFF = '2026-10-13T00:00:00Z';
+export const RESOLVE_CUTOFF = '2026-12-11T00:00:00Z';
 
 export const PYTHON_VERSION = '3.12';
 
@@ -34,11 +34,16 @@ export const HEIF_PACKAGE = 'pillow-heif==1.8.1';
  * runtime RapidOCR needs for its per-language models (the base install has
  * only its torch backend, which reads Chinese and English). `opendocument`:
  * odfdo, for .odt/.ods/.odp, which Docling's standard install leaves out.
+ * `granite` (reads scanned pages) and `equations` (equations to LaTeX) run
+ * Granite Docling models on mlx-vlm, so Apple Silicon only: on a processor a
+ * page takes most of a minute.
  */
 export const ADDON_PACKAGES = {
 	speech: [`docling[asr]==${DOCLING_VERSION}`, FFMPEG_PACKAGE],
 	ocrmac: [`docling[ocrmac]==${DOCLING_VERSION}`],
 	rapidocr: [`docling[rapidocr]==${DOCLING_VERSION}`],
+	granite: [`docling[vlm]==${DOCLING_VERSION}`],
+	equations: [`docling[vlm]==${DOCLING_VERSION}`],
 	opendocument: [`docling-slim[format-opendocument]==${DOCLING_VERSION}`],
 } as const;
 

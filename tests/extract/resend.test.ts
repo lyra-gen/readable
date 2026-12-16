@@ -84,6 +84,7 @@ function extractor(sidecar: FakeSidecar, timeoutSec = 0.05): ManagedDoclingExtra
 			figures: false,
 			ocr: { mode: 'auto', languages: ['en'], engine: 'auto' },
 			tableMode: 'accurate',
+			equations: false,
 			timeoutSec,
 			language: '',
 			timestamps: true,

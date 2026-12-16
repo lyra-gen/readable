@@ -7,7 +7,8 @@ import { kindOf } from '../../kinds';
 import { doclingSupports } from '../formats';
 import { mapConvertResponse } from '../response';
 import type { ConvertResponse, ConvertStatus } from '../response';
-import type { ManagedDocling, ManagedDoclingDeps } from './manager';
+import type { AddonId } from './installer';
+import type { ManagedDocling, ManagedDoclingDeps, ManagedOptions } from './manager';
 import { SidecarError, SidecarExited } from './sidecar';
 import { convertWithTextutil, isLegacyOffice, legacyRoute } from './legacy-office';
 import { createHash } from 'crypto';
@@ -28,6 +29,25 @@ const RECORDING_ALLOWANCE = 0.5;
 const MAX_RESENDS = 3;
 /** Checkpoints older than this belong to jobs that will not come back. */
 const CHECKPOINT_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * The options as this machine can serve them. Settings sync between computers,
+ * so a choice whose add-on is missing here falls back to what the base install
+ * does, with a warning, rather than failing.
+ */
+export function usableOptions(options: ManagedOptions, installed: (addon: AddonId) => boolean): { options: ManagedOptions; warnings: string[] } {
+	const warnings: string[] = [];
+	const usable = { ...options };
+	if (options.ocr.engine === 'granite' && !installed('granite')) {
+		usable.ocr = { ...options.ocr, engine: 'auto' };
+		if (options.ocr.mode !== 'off') warnings.push("Granite Docling isn't installed on this computer; using the automatic OCR engine");
+	}
+	if (options.equations && !installed('equations')) {
+		usable.equations = false;
+		warnings.push("The equations add-on isn't installed on this computer; equations are left out");
+	}
+	return { options: usable, warnings };
+}
 
 function sha256(text: string): string {
 	return createHash('sha256').update(text).digest('hex');
@@ -130,16 +150,18 @@ export class ManagedDoclingExtractor implements Extractor {
 		/** Killed deliberately, for a request other than `own`: this one did nothing wrong. */
 		const killedForAnother = (error: unknown, own: number | null) =>
 			canResend && error instanceof SidecarExited && error.killedFor !== undefined && error.killedFor !== own;
-		const options = this.deps.options();
+		const { options, warnings: missing } = usableOptions(this.deps.options(), (addon) => this.managed.addonInstalled(addon));
 		const sidecar = this.managed.sidecar;
 		const kind = kindOf(input.mime);
 		const lane = kind === 'audio' || kind === 'video' ? 'media' : 'document';
+		if (lane === 'document') for (const warning of missing) input.log?.('warn', warning);
 		const describing = options.describePictures && options.vision && kind === 'document';
 		// What changes the text; the vision server's address and key do not
 		const textOptions = {
 			kind,
 			ocr: options.ocr,
 			table_mode: options.tableMode,
+			equations: options.equations,
 			chunk_pages: CHUNK_PAGES,
 			language: options.language,
 			timestamps: options.timestamps,
@@ -181,7 +203,7 @@ export class ManagedDoclingExtractor implements Extractor {
 			const warmKey =
 				lane === 'media'
 					? `${sidecar.generation}:${options.language}`
-					: `${sidecar.generation}:${JSON.stringify(options.ocr)}:${options.tableMode}:${options.figures}:${describing ? `${options.vision?.url}|${options.vision?.model}|${options.vision?.prompt}` : ''}`;
+					: `${sidecar.generation}:${JSON.stringify(options.ocr)}:${options.tableMode}:${options.equations}:${options.figures}:${describing ? `${options.vision?.url}|${options.vision?.model}|${options.vision?.prompt}` : ''}`;
 			if (this.warmKeys.get(lane) !== warmKey) {
 				input.log?.('info', 'Loading Docling');
 				await sidecar.request('warmup', { options: convertOptions }, { signal });

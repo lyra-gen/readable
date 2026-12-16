@@ -42,6 +42,7 @@ import { QueueView } from './ui/queue-view';
 import { openNote, openQueue, openSettings, QUEUE_VIEW_TYPE } from './ui/workspace';
 import { StatusBar } from './ui/status-bar';
 import { vaultDataDir } from './storage/app-data';
+import { showWhatsNew } from './ui/whats-new';
 import { registerAttachWatcher } from './watch/attach-watcher';
 import { registerVaultWatcher } from './watch/vault-watcher';
 
@@ -143,6 +144,7 @@ export default class ReadablePlugin extends Plugin {
 			openSettings: actions.openSettings,
 			openNote: (notePath) => openNote(this.app, notePath),
 			doclingMissing: () => !this.managedDocling.ready,
+			doclingInstalling: () => this.managedDocling.installState.kind === 'installing',
 			installDocling: () => this.installDocling(),
 		});
 		this.register(() => results.dispose());
@@ -215,7 +217,15 @@ export default class ReadablePlugin extends Plugin {
 		// Resume persisted jobs once the vault index is ready
 		this.app.workspace.onLayoutReady(() => void service.init());
 		// Docling reads every file but plain text: without it there is nothing to do, so ask straight away
-		this.app.workspace.onLayoutReady(() => void doclingInit.then(() => this.promptDoclingInstall()));
+		this.app.workspace.onLayoutReady(() => void doclingInit.then(() => {
+			this.promptDoclingInstall();
+			showWhatsNew(this.app, {
+				version: this.manifest.version,
+				doclingReady: this.managedDocling.ready,
+				doclingNeedsUpdate: () => this.managedDocling.needsUpdate,
+				updateDocling: () => this.installDocling(),
+			});
+		}));
 	}
 
 	/** Once per load, a notice that stays until dismissed, while Docling is not installed. */
@@ -293,6 +303,7 @@ export default class ReadablePlugin extends Plugin {
 			figures: s.documentPictures !== 'skip',
 			ocr: { mode: s.doclingOcr, languages: resolveOcrLanguages(s.ocrLanguages), engine: s.ocrEngine },
 			tableMode: s.doclingTableMode,
+			equations: s.equations,
 			timeoutSec: s.doclingTimeout,
 		};
 	}

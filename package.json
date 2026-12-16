@@ -1,6 +1,6 @@
 {
 	"name": "readable",
-	"version": "0.1.6",
+	"version": "0.1.7",
 	"description": "Readable: Obsidian ingestion plugin by LyraGen",
 	"main": "main.js",
 	"type": "module",

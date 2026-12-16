@@ -307,6 +307,44 @@ def invoice_ru():
     image.save(out("invoice-ru.png"))
 
 
+# One equation per page, as MathML: page 1 keeps its text layer, page 2 is scanned
+EQUATIONS = [
+    ("Weighted mean", "The mean of the sample is", "<mover><mi>x</mi><mo>¯</mo></mover><mo>=</mo><mfrac><mn>1</mn><mi>n</mi></mfrac><munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>n</mi></munderover><msub><mi>w</mi><mi>i</mi></msub><msub><mi>x</mi><mi>i</mi></msub>"),
+    ("Smoothing integral", "The integral used for smoothing is", "<mi>S</mi><mo>=</mo><msubsup><mo>∫</mo><mn>0</mn><mi>t</mi></msubsup><mfrac><mi>s</mi><msqrt><mrow><mn>1</mn><mo>+</mo><msup><mi>s</mi><mn>2</mn></msup></mrow></msqrt></mfrac><mi>d</mi><mi>s</mi>"),
+]
+
+
+def scan_blank():
+    """scan-blank-en.pdf: a scanned page and its empty back, with scanner noise and a shadow along the edge."""
+    c = CONTENT["en"]
+    back = Image.new("L", (1240, 1754), 238)
+    back = Image.blend(back, Image.effect_noise(back.size, 24), 0.2)
+    ImageDraw.Draw(back).rectangle([0, 0, 14, 1754], fill=90)
+    render_page(c).convert("L").save(out("scan-blank-en.pdf"), "PDF", resolution=150, save_all=True, append_images=[back])
+
+
+def equations_en():
+    """equations-en.pdf: a digital page and a scanned one, so a test can tell which reader took which."""
+    import pypdfium2
+
+    pages = "".join(
+        f'<section><h1>{title}</h1><p>The survey covered every household in the district twice.</p><p>{intro}</p>'
+        f'<math display="block">{math}</math><p>Figures in brackets are standard errors of the estimate.</p></section>'
+        for title, intro, math in EQUATIONS
+    )
+    style = "body{font-family:Georgia;margin:48px;font-size:17px}math{font-size:24px}section{break-after:page}section:last-child{break-after:auto}"
+    print_pdf(f'<!doctype html><html><head><meta charset="utf-8"><style>{style}</style></head><body>{pages}</body></html>', "equations-en.pdf")
+    with open(out("equations-en.pdf"), "rb") as f:
+        digital = pypdfium2.PdfDocument(f.read())
+    with tempfile.TemporaryDirectory() as tmp:
+        scan = os.path.join(tmp, "scan.pdf")
+        digital[1].render(scale=150 / 72).to_pil().convert("L").save(scan, "PDF", resolution=150)
+        mixed = pypdfium2.PdfDocument.new()
+        mixed.import_pages(digital, [0])
+        mixed.import_pages(pypdfium2.PdfDocument(scan))
+        mixed.save(out("equations-en.pdf"))
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     only = set(sys.argv[1:])
@@ -317,6 +355,10 @@ def main():
             build(lang, c)
         if lang == "ru" and (not only or "invoice_ru" in only):
             invoice_ru()
+        if lang == "en" and (not only or "equations_en" in only):
+            equations_en()
+        if lang == "en" and (not only or "scan_blank" in only):
+            scan_blank()
         if not only or "heic" in only:
             if lang == "en":
                 heic(lang)

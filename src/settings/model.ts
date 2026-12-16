@@ -97,6 +97,8 @@ export interface ReadableSettings {
 	/** Managed mode only. */
 	ocrEngine: OcrEngine;
 	doclingTableMode: TableMode;
+	/** Write equations in documents as LaTeX. */
+	equations: boolean;
 	/** Seconds a file may go without progress before Docling gives up on it. */
 	doclingTimeout: number;
 	documents: DocumentPolicy;
@@ -169,6 +171,7 @@ export const DEFAULT_SETTINGS: ReadableSettings = {
 	ocrLanguages: '',
 	ocrEngine: 'auto',
 	doclingTableMode: 'accurate',
+	equations: false,
 	doclingTimeout: 600,
 	documents: 'read',
 	images: 'text',
@@ -261,6 +264,7 @@ const CHECKS: { [K in SettingKey]: Check<ReadableSettings[K]> } = {
 	ocrLanguages: isStr,
 	ocrEngine: oneOf(OCR_ENGINES),
 	doclingTableMode: oneOf(TABLE_MODES),
+	equations: isBool,
 	doclingTimeout: timeout,
 	documents: oneOf(DOCUMENT_POLICIES),
 	images: oneOf(IMAGE_POLICIES),

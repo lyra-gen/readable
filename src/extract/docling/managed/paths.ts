@@ -25,6 +25,10 @@ export interface ManagedPaths {
 	uvCache: string;
 	/** Scratch space for downloads. */
 	tmp: string;
+	/** An update is built here, beside the install in use; see `stagedPaths`. */
+	update: string;
+	/** Holds the old install only while an update takes its place. */
+	previous: string;
 	/** A folder per interrupted PDF: its finished page chunks, so the next attempt resumes. */
 	checkpoints: string;
 	/** `bin/`: uv, and ffmpeg once the speech add-on is installed. Put on PATH for the sidecar. */
@@ -48,7 +52,17 @@ export function managedPaths(root = appDataRoot()): ManagedPaths {
 		uvCache: path.join(root, 'uv-cache'),
 		tmp: path.join(root, 'tmp'),
 		checkpoints: path.join(root, 'checkpoints'),
+		update: path.join(root, 'update'),
+		previous: path.join(root, 'previous'),
 	};
+}
+
+/**
+ * The same layout inside `update/`. The Pythons stay shared: a venv points at
+ * its Python by absolute path, so that one must not move when the rest does.
+ */
+export function stagedPaths(paths: ManagedPaths): ManagedPaths {
+	return { ...managedPaths(paths.update), pythons: paths.pythons, uvCache: paths.uvCache };
 }
 
 /**

@@ -17,6 +17,8 @@ export function notify(message: string): void {
 export interface Action {
 	label: string;
 	run: () => void;
+	/** Leave the notice up, so its other actions stay within reach. */
+	keepOpen?: boolean;
 }
 
 export function noticeWithAction(message: string, action: Action | Action[], timeout = 8000): void {
@@ -34,7 +36,9 @@ export function noticeWithAction(message: string, action: Action | Action[], tim
 	buttons.forEach((btn, i) =>
 		btn.addEventListener('click', (evt) => {
 			evt.preventDefault();
-			notice.hide();
+			// Obsidian closes a notice on any click that reaches it
+			if (actions[i]?.keepOpen) evt.stopPropagation();
+			else notice.hide();
 			actions[i]?.run();
 		}),
 	);
@@ -48,6 +52,8 @@ export interface ResultHandlers {
 	openNote: (notePath?: string) => void;
 	/** Docling is not installed, so the fix is to install it rather than to look at settings. */
 	doclingMissing: () => boolean;
+	/** An install or update is under way; the queue resumes by itself when it ends. */
+	doclingInstalling: () => boolean;
 	installDocling: () => void;
 }
 
@@ -79,6 +85,7 @@ export class ResultNotifier {
 
 	/** Shown at once and kept until dismissed: the queue is paused waiting on the user. */
 	reportEngineUnavailable(job: Job): void {
+		if (this.handlers.doclingInstalling()) return notify('Files wait until Docling is ready.');
 		const action = this.handlers.doclingMissing()
 			? { label: 'Install', run: () => this.handlers.installDocling() }
 			: { label: 'Open settings', run: () => this.handlers.openSettings() };
